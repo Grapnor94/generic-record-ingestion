@@ -5,7 +5,7 @@ import { createImportBatch, failImportBatch, failClaimedImportBatch, getImportBa
 import { FrameworkError } from "../errors.js";
 import { prepareRecordStaging, RecordStagingCallbackError } from "./prepare-record-staging.js";
 import { persistRecordStaging } from "./persist-record-staging.js";
-import { withDedicatedConnection, type PostgresDatabase, type PostgresQueryable } from "../db/postgres.js";
+import { withDedicatedConnection, withTransaction, type PostgresDatabase, type PostgresQueryable } from "../db/postgres.js";
 import type { RecordSchemaContract, StagingDiagnostic } from "./types.js";
 import { UnsupportedRecordSchemaError } from "./validate-headers.js";
 import { sourceContentMetadata } from "./source-provenance.js";
@@ -70,21 +70,48 @@ async function runOnConnection(input: ConnectionInput, mode: "START" | "RESUME",
   const metadata = sourceContentMetadata(bytes);
   if (existing) {
     assertImportProvenance(existing, metadata);
-    // The database repeats the comparison atomically before filling missing fields.
-    // No completion may overwrite provenance established by a concurrent resume.
-    await completeImportSourceMetadata(input.db, { importId: input.importId, ...identity, ...metadata });
+    const supplied = { importId: input.importId, ...identity, ...metadata };
+    // A rollback must not make different bytes eligible for an initially incomplete attempt.
+    if (existing.sourceKind === null || existing.sourceSizeBytes === null || existing.sourceSha256 === null ||
+        (existing.sourceName === null && identity.sourceName !== null)) {
+      await completeImportSourceMetadata(input.db, supplied, "PIN");
+    }
+    const outcome = await withTransaction(input.db, async transaction => {
+      await completeImportSourceMetadata(transaction, supplied, "CLAIM");
+      try {
+        return await processSource({ ...input, db: transaction }, bytes, true);
+      } catch (error) {
+        if (!(error instanceof RecordStagingCallbackError)) throw error;
+        // Only commit if both the failure state and its diagnostic were written.
+        try {
+          await failClaimedImportBatch(transaction, {
+            importId: input.importId, issueCode: "STAGING_CALLBACK_ERROR", detail: errorDetail(error),
+          });
+        } catch {
+          throw error.cause;
+        }
+        return error;
+      }
+    });
+    if (outcome instanceof RecordStagingCallbackError) throw outcome.cause;
+    return outcome;
   } else if (source.kind === "LOCAL_FILE") {
     try { await updateImportSourceContentMetadata(input.db, { importId: input.importId, ...metadata }); }
     catch (error) { await bestEffortFail(input.db, input.importId, "IMPORT_PROVENANCE_ERROR", errorDetail(error)); throw error; }
   }
-  if (bytes.length > input.limits.maxSourceBytes) return failedSource(input, "SOURCE_SIZE_LIMIT_EXCEEDED", `Source size ${bytes.length} bytes exceeds maxSourceBytes ${input.limits.maxSourceBytes}.`, existing !== null);
+  return processSource(input, bytes, false);
+}
+
+async function processSource(input: ConnectionInput, bytes: Buffer, claimed: boolean): Promise<DurableImportResult> {
+  const { source } = input;
+  if (bytes.length > input.limits.maxSourceBytes) return failedSource(input, "SOURCE_SIZE_LIMIT_EXCEEDED", `Source size ${bytes.length} bytes exceeds maxSourceBytes ${input.limits.maxSourceBytes}.`, claimed);
   let csvText: string;
   if (source.kind === "CSV_TEXT") csvText = source.text;
   else {
     try { csvText = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
-    catch (error) { return failedSource(input, "FILE_READ_ERROR", errorDetail(error), existing !== null); }
+    catch (error) { return failedSource(input, "FILE_READ_ERROR", errorDetail(error), claimed); }
   }
-  return runRecordImportAfterBatch({ ...input, csvText }, existing !== null);
+  return runRecordImportAfterBatch({ ...input, csvText }, claimed);
 }
 async function failedSource(input: ConnectionInput, issueCode: string, detail: string, alreadyClaimed = false): Promise<DurableImportResult> {
   await (alreadyClaimed ? failClaimedImportBatch : failImportBatch)(input.db, { importId: input.importId, issueCode, detail });
@@ -174,6 +201,7 @@ async function runRecordImportAfterBatch(
       return resultFromCommittedSummary(input.db, input.importId, "FAILED");
     }
     if (error instanceof RecordStagingCallbackError) {
+      if (alreadyClaimed) throw error;
       await bestEffortTerminalize(fail, input.db, input.importId, "STAGING_CALLBACK_ERROR", errorDetail(error));
       throw error.cause;
     }
@@ -188,7 +216,8 @@ async function runRecordImportAfterBatch(
       alreadyClaimed,
     });
   } catch (error) {
-    await bestEffortTerminalize(fail, input.db, input.importId, "IMPORT_PERSISTENCE_ERROR", errorDetail(error));
+    // Never commit partial staging or let a disconnected owner fail a later retry.
+    if (!alreadyClaimed) await bestEffortTerminalize(fail, input.db, input.importId, "IMPORT_PERSISTENCE_ERROR", errorDetail(error));
     throw error;
   }
 

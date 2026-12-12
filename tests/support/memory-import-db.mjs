@@ -51,7 +51,7 @@ export class MemoryImportDb {
       const fields = ["schema_version", "source_kind", "source_name", "source_size_bytes", "source_sha256", "source_path"];
       if (fields.some((field, i) => batch[field] !== null && batch[field] !== values[i + 1])) return { rowCount: 0, rows: [] };
       fields.slice(1, 5).forEach((field, i) => { batch[field] ??= values[i + 2]; });
-      batch.status = "VALIDATING";
+      if (q.includes("set status = 'validating'")) batch.status = "VALIDATING";
       return { rowCount: 1, rows: [{ import_id: values[0] }] };
     }
     if (q.startsWith("update import_batch") && q.includes("set source_size_bytes")) {
