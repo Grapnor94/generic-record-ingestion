@@ -486,7 +486,7 @@ for (const partial of [false, true]) test(`two simultaneous matching resumes cla
     release: () => connection.release(),
     async query(sql, values) {
       const result = await connection.query(sql, values);
-      if (/source_kind = coalesce/i.test(sql) && result.rowCount === 1) successfulProvenanceClaims += 1;
+      if (/set status = 'VALIDATING'/i.test(sql) && result.rowCount === 1) successfulProvenanceClaims += 1;
       if (/from import_batch\s+where import_id/i.test(sql) && ++arrivals <= 2) {
         if (arrivals === 2) release();
         await gate;
@@ -498,7 +498,7 @@ for (const partial of [false, true]) test(`two simultaneous matching resumes cla
     const input = { database, importId: "race-resume", contract: { schemaVersion: "v1", requiredHeaders: ["id", "name"] }, source: { kind: "CSV_TEXT", text }, transform: row => ({ name: row.name }), getRecordId: row => row.id, diagnose: () => [{ code: "WARN", severity: "WARNING", detail: "one warning" }] };
     const outcomes = await Promise.allSettled([workflow.resumeDurableImport(input), workflow.resumeDurableImport(input)]);
     assert.equal(outcomes.filter(outcome => outcome.status === "fulfilled" && outcome.value.status === "VALIDATED").length, 1);
-    assert.equal(successfulProvenanceClaims, 1, "only the successful resume claimant may complete provenance");
+    assert.equal(successfulProvenanceClaims, 1, "only one resume may own validation");
     const rejected = outcomes.find(outcome => outcome.status === "rejected");
     assert.ok(rejected.reason instanceof FrameworkError);
     assert.equal(rejected.reason.code, "IMPORT_NOT_RESUMABLE");
@@ -509,6 +509,75 @@ for (const partial of [false, true]) test(`two simultaneous matching resumes cla
   } finally { await pool.end(); }
 }));
 
+
+for (const point of ["claim", "stage", "commit"]) test(`resume disconnect after ${point} leaves one recoverable outcome`, async () => withDatabase(async (client, schema) => {
+  const { resumeDurableImport } = await import("../../dist/ingestion/durable-import.js");
+  await runMigrations(clientDatabase(client));
+  const importId = "interrupted";
+  const text = "id,name\n1,Synthetic\n2,Example\n";
+  await createImportBatch(client, { importId, schemaVersion: "v1" });
+  const input = {
+    database: clientDatabase(client), importId, contract: { schemaVersion: "v1", requiredHeaders: ["id", "name"] },
+    source: { kind: "CSV_TEXT", text }, transform: row => ({ name: row.name }), getRecordId: row => row.id,
+    diagnose: () => [{ code: "WARN", severity: "WARNING", detail: "synthetic" }],
+  };
+  const owner = new Client(connectionConfig);
+  await owner.connect();
+  let disconnected = false;
+  try {
+    await owner.query(`set search_path to "${schema}", public`);
+    const observed = { async query(sql, values) {
+      const result = await owner.query(sql, values);
+      if ((point === "claim" && /set status = 'VALIDATING'/i.test(sql)) ||
+          (point === "stage" && /insert into import_stage_row/i.test(sql)) ||
+          (point === "commit" && sql === "commit")) {
+        disconnected = true;
+        await owner.end();
+        throw new Error("lost connection");
+      }
+      return result;
+    } };
+    await assert.rejects(resumeDurableImport({ ...input, database: clientDatabase(observed) }), /lost connection/);
+  } finally { if (!disconnected) await owner.end(); }
+  assert.equal(disconnected, true);
+  const attempt = await getImportBatch(client, importId);
+  assert.equal(attempt.sourceSha256, createHash("sha256").update(text).digest("hex"));
+  if (point !== "commit") {
+    assert.equal(attempt.status, "RECEIVED");
+    assert.equal((await listImportRows(client, importId)).length, 0);
+    assert.equal((await listImportIssues(client, importId)).length, 0);
+    await assert.rejects(resumeDurableImport({ ...input, source: { ...input.source, text: text.replace("Example", "Changed") } }),
+      { code: "SOURCE_PROVENANCE_MISMATCH" });
+    assert.equal((await resumeDurableImport(input)).status, "VALIDATED");
+  }
+  await assert.rejects(resumeDurableImport(input), { code: "IMPORT_NOT_RESUMABLE" });
+  const summary = await getImportSummary(client, importId);
+  assert.equal(summary.status, "VALIDATED");
+  assert.equal(summary.rowCount, 2);
+  assert.equal(summary.warningCount, 2);
+}));
+
+test("a failed callback diagnostic rolls back the claim and preserves the original error", async () => withDatabase(async client => {
+  const { resumeDurableImport } = await import("../../dist/ingestion/durable-import.js");
+  await runMigrations(clientDatabase(client));
+  const importId = "callback-recovery";
+  await createImportBatch(client, { importId, schemaVersion: "v1" });
+  const cause = new Error("synthetic callback failure");
+  const input = {
+    importId, contract: { schemaVersion: "v1", requiredHeaders: ["id", "name"] },
+    source: { kind: "CSV_TEXT", text: "id,name\n1,Synthetic\n" },
+    transform() { throw cause; }, getRecordId: row => row.id,
+  };
+  const blocked = { async query(sql, values) {
+    if (/insert into import_issue/i.test(sql)) throw new Error("synthetic diagnostic failure");
+    return client.query(sql, values);
+  } };
+  await assert.rejects(resumeDurableImport({ ...input, database: clientDatabase(blocked) }), error => error === cause);
+  assert.equal((await getImportBatch(client, importId)).status, "RECEIVED");
+  await assert.rejects(resumeDurableImport({ ...input, database: clientDatabase(client) }), error => error === cause);
+  assert.equal((await getImportBatch(client, importId)).status, "FAILED");
+  assert.equal((await listImportIssues(client, importId))[0].issueCode, "STAGING_CALLBACK_ERROR");
+}));
 
 test("resume cannot overwrite provenance established after its initial read", async () => withDatabase(async client => {
   const { resumeDurableImport } = await import("../../dist/ingestion/durable-import.js");

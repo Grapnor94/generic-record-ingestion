@@ -11,7 +11,7 @@ export async function persistRecordStaging(
   db: PostgresQueryable,
   input: { importId:string; rows:PreparedRecord[]; alreadyClaimed?: boolean },
 ): Promise<{status:"VALIDATED"|"FAILED"; issueCount:number}> {
-  return withTransaction(db, async (transaction) => {
+  const persist = async (transaction: PostgresQueryable) => {
     if (!input.alreadyClaimed) {
       const transition=await transaction.query(`update import_batch set status = 'VALIDATING', updated_at = clock_timestamp() where import_id = $1 and status = 'RECEIVED' returning import_id`,[input.importId]);
       if(transition.rowCount!==1) throw new FrameworkError("IMPORT_NOT_RESUMABLE", "Import must be in RECEIVED status before validation.");
@@ -27,5 +27,7 @@ export async function persistRecordStaging(
     const status:"FAILED"|"VALIDATED"=invalidRows.length>0?"FAILED":"VALIDATED";
     await transaction.query(`update import_batch set status = $2, updated_at = clock_timestamp() where import_id = $1`,[input.importId,status]);
     return {status,issueCount:input.rows.reduce((sum,row)=>sum+row.diagnostics.length,0)};
-  });
+  };
+  // A resume already holds the claim lock and must own the only COMMIT.
+  return input.alreadyClaimed ? persist(db) : withTransaction(db, persist);
 }

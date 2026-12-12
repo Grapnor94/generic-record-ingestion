@@ -100,7 +100,11 @@ The [operating-envelope evidence](docs/v0.8-bounded-operating-envelope.md) recor
 
 ## Explicit recovery and provenance
 
-Use `getImportAttempt(database, importId)` to inspect a prior attempt. It returns `ImportBatch | null`; `getImportSummary` returns `ImportSummary | null`. Only `RECEIVED` can resume. `VALIDATING` is never reclaimed, and `VALIDATED` and `FAILED` are terminal. Duplicate start always throws `IMPORT_ALREADY_EXISTS`.
+Use `getImportAttempt(database, importId)` to inspect a prior attempt. It returns `ImportBatch | null`. Use `getImportSummary` for the committed counts. Only `RECEIVED` can resume. Duplicate start always throws `IMPORT_ALREADY_EXISTS`.
+
+Resume pins missing source metadata before validation. It then checks provenance again and holds a PostgreSQL row lock from the conditional claim through validation, staging, diagnostics and terminal status. Supply an idle dedicated client or a pool. Another resume may observe RECEIVED while the first transaction is active, but must wait for the lock and recheck eligibility. Keep callbacks bounded and safe to repeat. Database rollback cannot undo external side effects.
+
+After a disconnect, inspect the attempt on a fresh connection. If the transaction rolled back, resupply the same bytes for the RECEIVED attempt. The established hash survives rollback. If the commit succeeded but its reply was lost, read the terminal VALIDATED or FAILED summary without starting a second import. A committed VALIDATING row from older code has no safe ownership information. Do not reset it automatically. Stop older writers and reconcile those historical attempts separately before retrying any source.
 
 ```ts
 import { getImportAttempt, resumeDurableImport, type DurableImportInput } from "generic-record-ingestion";
@@ -153,7 +157,7 @@ Expected operation/configuration failures throw the root `FrameworkError`. Branc
 | `SOURCE_PROVENANCE_MISMATCH` | Resupplied source/schema conflicts with stored identity |
 | `MIGRATION_CHECKSUM_MISMATCH` | A checksummed migration's file bytes changed |
 
-Expected source/content failures return a durable `FAILED` result: issue codes include `CSV_PARSE_ERROR`, `DUPLICATE_HEADER`, `SCHEMA_HEADER_ERROR`, `FILE_READ_ERROR`, `SOURCE_SIZE_LIMIT_EXCEEDED`, and `ROW_LIMIT_EXCEEDED`, plus row diagnostics. Durable callback failures rethrow the original cause after best-effort `STAGING_CALLBACK_ERROR` terminalization. Unexpected persistence or provenance-write failures also preserve the original exception after best-effort failure recording. Not every thrown error is a `FrameworkError`.
+Expected source and content failures return a durable `FAILED` result. Issue codes include `CSV_PARSE_ERROR`, `DUPLICATE_HEADER`, `SCHEMA_HEADER_ERROR`, `FILE_READ_ERROR`, `SOURCE_SIZE_LIMIT_EXCEEDED`, and `ROW_LIMIT_EXCEEDED`, plus row diagnostics. Durable callback failures rethrow the original cause after best-effort `STAGING_CALLBACK_ERROR` recording. On resume, unexpected staging errors and failed diagnostic writes roll back the claim. Start retains best-effort failure recording. Not every thrown error is a `FrameworkError`.
 
 `runMigrations(database, options?)` uses bundled SQL files by default. `RunMigrationsOptions.migrationsDir` selects an alternate directory. Migrations run forward in filename order, on one dedicated connection under an advisory lock, with each migration and its ledger entry in one transaction. Exact file bytes are SHA-256 checked before new pending migrations execute.
 
