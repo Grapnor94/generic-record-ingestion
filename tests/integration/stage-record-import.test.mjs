@@ -1,3 +1,4 @@
+import { expandInsert } from "../support/expand-insert.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { stageRecordImport } from "../../dist/ingestion/stage-record-import.js";
@@ -6,6 +7,8 @@ class MemoryDb {
   constructor(){this.batches=new Map();this.stage=[];this.issues=[];this.snapshot=null;}
   clone(){return {batches:new Map(this.batches),stage:structuredClone(this.stage),issues:structuredClone(this.issues)};}
   async query(sql,values=[]){const q=sql.replace(/\s+/g," ").trim().toLowerCase();
+    const batch = expandInsert(this, sql, q, values);
+    if (batch) return batch;
     if(q==="begin"){this.snapshot=this.clone();return {rowCount:null,rows:[]};}
     if(q==="commit"){this.snapshot=null;return {rowCount:null,rows:[]};}
     if(q==="rollback"){if(this.snapshot){this.batches=this.snapshot.batches;this.stage=this.snapshot.stage;this.issues=this.snapshot.issues;}this.snapshot=null;return {rowCount:null,rows:[]};}

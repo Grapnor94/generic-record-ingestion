@@ -1,3 +1,4 @@
+import { expandInsert } from "./expand-insert.mjs";
 export class MemoryImportDb {
   constructor() {
     this.batches = new Map();
@@ -20,6 +21,8 @@ export class MemoryImportDb {
 
   async query(sql, values = []) {
     const q = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    const batch = expandInsert(this, sql, q, values);
+    if (batch) return batch;
     if (q === "begin") {
       this.snapshot = this.clone();
       return { rowCount: null, rows: [] };

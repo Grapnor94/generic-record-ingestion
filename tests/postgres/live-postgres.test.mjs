@@ -604,3 +604,56 @@ test("resume cannot overwrite provenance established after its initial read", as
   assert.deepEqual(await listImportRows(client, "provenance-race"), []);
   assert.deepEqual(await listImportIssues(client, "provenance-race"), []);
 }));
+
+test("wide staging preserves rejects and rolls back a late duplicate", async () => withDatabase(async client => {
+  await runMigrations(clientDatabase(client));
+  const importId = "wide";
+  await client.query("insert into import_batch(import_id,schema_version,status) values ('wide','v1','RECEIVED')");
+  const size = process.env.STAGING_BENCH === "1" ? 25000 : 501;
+  const rows = Array.from({ length: size }, (_, index) => {
+    const rowNumber = index + 1;
+    const rawSourceRow = Object.fromEntries(Array.from({length: 16}, (_, k) => ["field"+k, " synthetic-"+rowNumber+"-"+k+" "]));
+    return { rowNumber, recordId: " R-"+rowNumber+" ", rawSourceRow,
+      sourceRow: { ...rawSourceRow, field0: rawSourceRow.field0.trim(), extra: [null, index] },
+      diagnostics: rowNumber % 10 ? [] : [
+        {code:"BAD", severity:"ERROR", fieldKey:"field0", detail:"reject "+rowNumber},
+        {code:"NOTE", severity:"WARNING", detail:"note "+rowNumber},
+      ] };
+  });
+  await assert.rejects(persistRecordStaging(client, {importId, rows:[...rows.slice(0,500),rows[0]]}), {code:"23505"});
+  assert.deepEqual((await client.query(`select status,(select count(*)::int from import_stage_row) as staged,
+    (select count(*)::int from import_issue) as issues from import_batch`)).rows, [{status:"RECEIVED", staged:0, issues:0}]);
+  let calls = 0;
+  const db = {query(...args) { calls++; return client.query(...args); }};
+  const start = performance.now();
+  const result = await persistRecordStaging(db, {importId, rows});
+  const ms = Math.round(performance.now()-start);
+  const peakKiB = process.resourceUsage().maxRSS;
+  assert.deepEqual(result, {status:"FAILED", issueCount:Math.floor(size/10)*2});
+  const hash = createHash("sha256");
+  for (const sql of [
+    "select row_number,record_id,source_row,raw_source_row,validation_status from import_stage_row order by row_number",
+    "select row_number,record_id,issue_code,severity,field_key,detail from import_issue order by issue_id",
+  ]) {
+    const records = (await client.query(sql)).rows;
+    assert.equal(records.length, sql.includes("import_issue") ? result.issueCount : size);
+    for (const record of records) hash.update(JSON.stringify(record)+"\n");
+  }
+  const digest = hash.digest("hex");
+  assert.ok(calls <= 5 + 2 * Math.ceil(size / 500));
+  if (size === 25000) assert.equal(digest, "baa0a3bbbc20aa2ae1b17f0cfa4bc72bffe9a73be696fc65be87262aad2817c6");
+  else assert.equal(digest, "da86a774cd8e699e511193662f0e42f8ec765cefce2af97d9098393d520285f1");
+  console.log({size,calls,ms,peakKiB,digest});
+}));
+
+test("one row can span multiple ordered diagnostic batches", async () => withDatabase(async client => {
+  await runMigrations(clientDatabase(client));
+  await client.query("insert into import_batch(import_id,schema_version,status) values ('many','v1','RECEIVED')");
+  const diagnostics = Array.from({length:501}, (_, i) => ({code:"NOTE", severity:"WARNING", detail:String(i)}));
+  const result = await persistRecordStaging(client, {importId:"many", rows:[
+    {rowNumber:1, recordId:null, sourceRow:{}, rawSourceRow:{}, diagnostics},
+  ]});
+  assert.deepEqual(result, {status:"VALIDATED", issueCount:501});
+  const issues = await client.query("select detail from import_issue where row_number=1 and record_id is null order by issue_id");
+  assert.deepEqual(issues.rows.map(row => row.detail), diagnostics.map(d => d.detail));
+}));

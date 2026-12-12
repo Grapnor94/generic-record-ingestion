@@ -1,3 +1,4 @@
+import { expandInsert } from "../support/expand-insert.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -27,6 +28,8 @@ class MemoryImportDb {
 
   async query(sql, values = []) {
     const q = sql.replace(/\s+/g, " ").trim().toLowerCase();
+    const batch = expandInsert(this, sql, q, values);
+    if (batch) return batch;
 
     if (q === "begin") {
       this.snapshot = this.clone();
